@@ -1163,72 +1163,147 @@
       return getDateKey(new Date());
     }
 
-    // === ОБЩАЯ СИНХРОНИЗАЦИЯ МЕЖДУ УСТРОЙСТВАМИ ===
+    // === ОБЩАЯ СИНХРОНИЗАЦИЯ МЕЖДУ УСТРОЙСТВАМИ (КОМПАКТНЫЙ ФОРМАТ) ===
     const SYNC_ROOM_STORAGE_KEY = 'rmm_sasha_sync_room_v1';
-    const STATE_STORAGE_KEY = 'tracker_v14_synced_state';
+    const STATE_STORAGE_KEY = 'tracker_v15_synced_state';
     const DEFAULT_SYNC_ROOM = 'rmm-sasha-2026-shared';
-    // Публичный бесплатный Key-Value сервис для синхронизации между устройствами
-    const KV_API_BASE = 'https://keyvalue.immanuel.co/api/KeyVal';
+    // Используем компактную полезную нагрузку (только прогресс и задачи), чтобы не раздувать запросы
+    const SYNC_ENDPOINTS = [
+      'https://keyvalue.immanuel.co/api/KeyVal'
+    ];
 
     let syncRoom = safeGet(SYNC_ROOM_STORAGE_KEY) || DEFAULT_SYNC_ROOM;
     let lastSyncedAt = 0;
+    let syncSeq = 0;
     let isSyncing = false;
-    let syncStatusLabel = 'Локально';
+    let syncStatusLabel = 'Ожидание';
+
+    function getCompactPayload(st) {
+      return {
+        rmmCompletedIds: Array.isArray(st.rmmCompletedIds) ? st.rmmCompletedIds : [],
+        rmmDailyLog: st.rmmDailyLog && typeof st.rmmDailyLog === 'object' ? st.rmmDailyLog : {},
+        sashaChecks: st.sashaChecks && typeof st.sashaChecks === 'object' ? st.sashaChecks : {},
+        sashaTasks: Array.isArray(st.sashaTasks) ? st.sashaTasks : []
+      };
+    }
 
     function getFullRoomKey() {
-      return `study_tracker_${syncRoom.trim() || DEFAULT_SYNC_ROOM}`;
+      const clean = (syncRoom || DEFAULT_SYNC_ROOM).trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+      return `st15_${clean || DEFAULT_SYNC_ROOM}`;
     }
 
-    function setSyncStatus(text) {
+    function setSyncStatus(text, isError = false) {
       syncStatusLabel = text;
       const el = document.getElementById('sync-status-label');
-      if (el) el.textContent = text;
+      if (el) {
+        el.textContent = text;
+        el.style.color = isError ? '#fca5a5' : 'var(--muted)';
+        el.style.borderColor = isError ? 'rgba(239,68,68,0.45)' : 'var(--border)';
+      }
     }
 
-    function applyCloudEnvelope(envelope) {
-      if (!envelope || typeof envelope !== 'object' || !envelope.data) return false;
-      const remoteTs = Number(envelope.updatedAt || 0);
-      if (remoteTs <= lastSyncedAt) return false;
+    function mergeCompactIntoState(remotePayload, remoteSeq, remoteTs) {
+      if (!remotePayload || typeof remotePayload !== 'object') return false;
+      const seq = Number(remoteSeq || 0);
+      const ts = Number(remoteTs || 0);
+      if (seq <= syncSeq && ts <= lastSyncedAt) return false;
 
-      const d = envelope.data;
-      state = {
-        rmmDays: Array.isArray(d.rmmDays) && d.rmmDays.length ? d.rmmDays : JSON.parse(JSON.stringify(RMM_DEFAULT_DAYS)),
-        rmmCompletedIds: Array.isArray(d.rmmCompletedIds) ? d.rmmCompletedIds : [],
-        rmmDailyLog: d.rmmDailyLog && typeof d.rmmDailyLog === 'object' ? d.rmmDailyLog : {},
-        sashaTasks: Array.isArray(d.sashaTasks) && d.sashaTasks.length ? d.sashaTasks : JSON.parse(JSON.stringify(SASHA_DEFAULT_TASKS)),
-        sashaChecks: d.sashaChecks && typeof d.sashaChecks === 'object' ? d.sashaChecks : {}
-      };
-      lastSyncedAt = remoteTs;
-      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: lastSyncedAt, data: state }));
-      return true;
+      let changed = false;
+
+      if (Array.isArray(remotePayload.rmmCompletedIds)) {
+        const mergedIds = Array.from(new Set([...(state.rmmCompletedIds || []), ...remotePayload.rmmCompletedIds]));
+        if (seq > syncSeq || ts > lastSyncedAt) {
+          // Если удалённая версия новее по счётчику/времени, берём её актуальный список
+          if (JSON.stringify(state.rmmCompletedIds) !== JSON.stringify(remotePayload.rmmCompletedIds)) {
+            state.rmmCompletedIds = remotePayload.rmmCompletedIds.slice();
+            changed = true;
+          }
+        } else if (mergedIds.length !== (state.rmmCompletedIds || []).length) {
+          state.rmmCompletedIds = mergedIds;
+          changed = true;
+        }
+      }
+
+      if (remotePayload.rmmDailyLog && typeof remotePayload.rmmDailyLog === 'object') {
+        Object.keys(remotePayload.rmmDailyLog).forEach((dayKey) => {
+          const remoteArr = Array.isArray(remotePayload.rmmDailyLog[dayKey]) ? remotePayload.rmmDailyLog[dayKey] : [];
+          if (JSON.stringify(state.rmmDailyLog[dayKey] || []) !== JSON.stringify(remoteArr)) {
+            state.rmmDailyLog[dayKey] = remoteArr.slice();
+            changed = true;
+          }
+        });
+      }
+
+      if (remotePayload.sashaChecks && typeof remotePayload.sashaChecks === 'object') {
+        Object.keys(remotePayload.sashaChecks).forEach((dayKey) => {
+          const remoteDay = remotePayload.sashaChecks[dayKey] || {};
+          const localDay = state.sashaChecks[dayKey] || {};
+          const mergedDay = { ...localDay, ...remoteDay };
+          if (JSON.stringify(localDay) !== JSON.stringify(mergedDay)) {
+            state.sashaChecks[dayKey] = mergedDay;
+            changed = true;
+          }
+        });
+      }
+
+      if (Array.isArray(remotePayload.sashaTasks) && remotePayload.sashaTasks.length) {
+        if (JSON.stringify(state.sashaTasks) !== JSON.stringify(remotePayload.sashaTasks)) {
+          state.sashaTasks = JSON.parse(JSON.stringify(remotePayload.sashaTasks));
+          changed = true;
+        }
+      }
+
+      if (seq > syncSeq) syncSeq = seq;
+      if (ts > lastSyncedAt) lastSyncedAt = ts;
+
+      safeSet(STATE_STORAGE_KEY, JSON.stringify({
+        updatedAt: lastSyncedAt,
+        seq: syncSeq,
+        data: state
+      }));
+      return changed;
     }
 
-    async function pushToCloud(force = false) {
-      if (isSyncing && !force) return;
+    async function pushToCloud() {
+      if (isSyncing) return;
       isSyncing = true;
-      const ts = Date.now();
-      lastSyncedAt = Math.max(lastSyncedAt, ts);
-      const envelope = { updatedAt: lastSyncedAt, data: state };
-      safeSet(STATE_STORAGE_KEY, JSON.stringify(envelope));
+      syncSeq += 1;
+      lastSyncedAt = Date.now();
 
-      const key = encodeURIComponent(getFullRoomKey());
+      const envelope = {
+        updatedAt: lastSyncedAt,
+        seq: syncSeq,
+        compact: getCompactPayload(state)
+      };
+
+      safeSet(STATE_STORAGE_KEY, JSON.stringify({
+        updatedAt: lastSyncedAt,
+        seq: syncSeq,
+        data: state
+      }));
+
+      const encodedKey = encodeURIComponent(getFullRoomKey());
+      const encodedVal = encodeURIComponent(JSON.stringify(envelope));
+      const base = SYNC_ENDPOINTS[0];
+
       try {
-        // Сначала пробуем обновить существующий ключ (Update), при необходимости создаём (Store)
-        let res = await fetch(`${KV_API_BASE}/Update/${key}/${encodeURIComponent(JSON.stringify(envelope))}`, {
-          method: 'POST'
+        let res = await fetch(`${base}/Update/${encodedKey}/${encodedVal}`, {
+          method: 'POST',
+          cache: 'no-store'
         });
         if (!res.ok) {
-          res = await fetch(`${KV_API_BASE}/Store/${key}/${encodeURIComponent(JSON.stringify(envelope))}`, {
-            method: 'POST'
+          res = await fetch(`${base}/Store/${encodedKey}/${encodedVal}`, {
+            method: 'POST',
+            cache: 'no-store'
           });
         }
         if (res.ok) {
-          setSyncStatus('Облако: синхронизировано ✓');
+          setSyncStatus(`Облако ✓ (#${syncSeq})`, false);
         } else {
-          setSyncStatus('Локально (сервер недоступен)');
+          setSyncStatus(`Сервер ${res.status} (локально)`, true);
         }
       } catch (e) {
-        setSyncStatus('Локально (нет сети)');
+        setSyncStatus('Нет связи с облаком (локально)', true);
       } finally {
         isSyncing = false;
       }
@@ -1237,31 +1312,35 @@
     async function pullFromCloud() {
       if (isSyncing) return false;
       isSyncing = true;
-      const key = encodeURIComponent(getFullRoomKey());
+      const encodedKey = encodeURIComponent(getFullRoomKey());
+      const base = SYNC_ENDPOINTS[0];
+
       try {
-        const res = await fetch(`${KV_API_BASE}/Get/${key}?t=${Date.now()}`, {
+        const res = await fetch(`${base}/Get/${encodedKey}?_=${Date.now()}`, {
           method: 'GET',
           cache: 'no-store'
         });
         if (!res.ok) {
-          setSyncStatus('Облако: готово к записи');
+          setSyncStatus(`Облако: статус ${res.status}`, true);
           return false;
         }
         const rawText = await res.text();
         if (!rawText || rawText === 'null' || rawText === '""') {
-          setSyncStatus('Облако: пусто (сохранит при изменении)');
+          setSyncStatus('Облако пусто — поставьте галочку', false);
           return false;
         }
-        // keyvalue.immanuel.co иногда возвращает строку в кавычках
+
         let parsed = JSON.parse(rawText);
         if (typeof parsed === 'string') {
           parsed = JSON.parse(parsed);
         }
-        const changed = applyCloudEnvelope(parsed);
-        setSyncStatus('Облако: актуально ✓');
+
+        const payload = parsed.compact || parsed.data || null;
+        const changed = mergeCompactIntoState(payload, parsed.seq, parsed.updatedAt);
+        setSyncStatus(`Облако ✓ (${new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })})`, false);
         return changed;
       } catch (e) {
-        setSyncStatus('Локально (офлайн)');
+        setSyncStatus('Ошибка загрузки из облака', true);
         return false;
       } finally {
         isSyncing = false;
@@ -1276,6 +1355,7 @@
           const parsed = JSON.parse(raw);
           if (parsed && parsed.data) {
             lastSyncedAt = Number(parsed.updatedAt || 0);
+            syncSeq = Number(parsed.seq || 0);
             const d = parsed.data;
             return {
               rmmDays: Array.isArray(d.rmmDays) && d.rmmDays.length ? d.rmmDays : fresh.rmmDays,
@@ -1287,14 +1367,15 @@
           }
         } catch (e) {}
       }
-      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: 0, data: fresh }));
+      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: 0, seq: 0, data: fresh }));
       return fresh;
     }
 
     let state = loadState();
     function saveState() {
       lastSyncedAt = Date.now();
-      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: lastSyncedAt, data: state }));
+      syncSeq += 1;
+      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: lastSyncedAt, seq: syncSeq, data: state }));
       pushToCloud();
     }
 
