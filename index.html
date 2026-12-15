@@ -593,6 +593,7 @@
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span id="sync-status-label" style="font-size:0.78rem;color:var(--muted);padding:5px 10px;border-radius:8px;background:var(--panel-2);border:1px solid var(--border);">Синхронизация</span>
         <button type="button" id="sync-now-btn" class="mini-btn" title="Обновить данные с другого устройства">↻ Обновить</button>
+        <button type="button" id="sync-code-btn" class="mini-btn" title="Перенести прогресс кодом, если сеть блокирует облако">⇄ Код</button>
         <button type="button" id="logout-btn" class="btn-logout">Выйти</button>
       </div>
     </div>
@@ -669,6 +670,23 @@
           <div id="rmm-week-sub" style="color:var(--muted);font-size:0.8rem;margin-top:8px;">За текущую неделю отмечено: 0 пунктов</div>
         </div>
       </div>
+    </div>
+
+    <!-- ПАНЕЛЬ БЫСТРОГО ПЕРЕНОСА ПО КОДУ (ЕСЛИ ОБЛАКО ЗАБЛОКИРОВАНО) -->
+    <div id="sync-code-panel" class="card hidden" style="border-color:var(--cyan);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <strong style="font-size:0.95rem;">⇄ Быстрый перенос прогресса между устройствами</strong>
+        <button type="button" id="close-sync-code-btn" class="mini-btn">✕ Закрыть</button>
+      </div>
+      <div style="font-size:0.82rem;color:var(--muted);margin-bottom:8px;">
+        Если облако недоступно в вашей сети, нажмите «Скопировать код» на одном устройстве и вставьте его в поле на другом, затем нажмите «Применить».
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <button type="button" id="copy-sync-code-btn" class="mini-btn" style="color:#fff;border-color:var(--cyan);">📋 Скопировать код</button>
+        <button type="button" id="apply-sync-code-btn" class="mini-btn" style="color:#fff;border-color:var(--green);">✓ Применить код</button>
+      </div>
+      <textarea id="sync-code-area" rows="3" placeholder="Вставьте сюда код синхронизации с другого устройства..." style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:0.82rem;outline:none;resize:vertical;"></textarea>
+      <div id="sync-code-msg" style="font-size:0.8rem;color:var(--green);margin-top:6px;min-height:18px;"></div>
     </div>
 
     <!-- ВКЛАДКА 4: УЧЕБНЫЕ ДНИ -->
@@ -1107,50 +1125,30 @@
 
     const SASHA_DEFAULT_TASKS = [
       {
-        id: 's-eng',
-        subject: 'Английский язык',
-        title: 'Английский язык: практика и дз',
-        desc: 'Практика (чтение, разговор, разбор ошибок) и домашнее задание',
-        nextTopic: ''
-      },
-      {
         id: 's-math',
-        subject: 'Математика',
         title: 'Математика',
-        desc: 'Текущая тема: Тригонометрия и функции',
-        nextTopic: 'Следующая тема (после недели): Производные и прогрессии'
+        desc: 'Текущая тема: базовые и средние задачи',
+        nextTopic: 'Следующая тема: следующая неделя'
       },
       {
         id: 's-phys',
-        subject: 'Физика',
         title: 'Физика',
-        desc: 'Текущая тема: Кинематика и динамика',
-        nextTopic: 'Следующая тема (после недели): Законы сохранения'
+        desc: 'Текущая тема: задачи и разбор формул',
+        nextTopic: 'Следующая тема: следующая неделя'
       },
       {
-        id: 's-prog',
-        subject: 'Программирование',
-        title: 'Программирование',
-        desc: 'Текущая тема: Префиксные суммы и хэш-таблицы',
-        nextTopic: 'Следующая тема (после недели): Бинарный поиск и указатели'
+        id: 's-py',
+        title: 'Python и алгоритмы',
+        desc: 'Текущая тема: практика кода и задач',
+        nextTopic: 'Следующая тема: следующая неделя'
+      },
+      {
+        id: 's-eng',
+        title: 'Английский язык',
+        desc: 'Слова, чтение и практика',
+        nextTopic: ''
       }
     ];
-
-    function createFreshState() {
-      return {
-        rmmDays: JSON.parse(JSON.stringify(RMM_DEFAULT_DAYS)),
-        rmmCompletedIds: [],
-        rmmDailyLog: {},
-        sashaTasks: JSON.parse(JSON.stringify(SASHA_DEFAULT_TASKS)),
-        sashaChecks: {}
-      };
-    }
-
-    let currentUser = null;
-    let viewingUser = null;
-    let selectedDateKey = null;
-    let editingTaskId = null;
-    let editingRmmId = null;
 
     function getDateKey(dateObj) {
       const y = dateObj.getFullYear();
@@ -1163,37 +1161,48 @@
       return getDateKey(new Date());
     }
 
-    // === ОБЩАЯ СИНХРОНИЗАЦИЯ МЕЖДУ УСТРОЙСТВАМИ (КОМПАКТНЫЙ ФОРМАТ) ===
+    function createFreshState() {
+      return {
+        rmmDays: JSON.parse(JSON.stringify(RMM_DEFAULT_DAYS)),
+        rmmCompletedIds: [],
+        rmmDailyLog: {},
+        sashaTasks: JSON.parse(JSON.stringify(SASHA_DEFAULT_TASKS)),
+        sashaChecks: {}
+      };
+    }
+
+    let currentUser = null;
+    let viewingUser = 'rmm';
+    let selectedDateKey = getTodayKey();
+    let editingTaskId = null;
+    let editingRmmId = null;
+
+    // === НАДЁЖНАЯ СИНХРОНИЗАЦИЯ МЕЖДУ УСТРОЙСТВАМИ (ОБЛАКО + КОД ПЕРЕНОСА) ===
     const SYNC_ROOM_STORAGE_KEY = 'rmm_sasha_sync_room_v1';
-    const STATE_STORAGE_KEY = 'tracker_v15_synced_state';
+    const STATE_STORAGE_KEY = 'tracker_v16_synced_state';
     const DEFAULT_SYNC_ROOM = 'rmm-sasha-2026-shared';
-    // Используем компактную полезную нагрузку (только прогресс и задачи), чтобы не раздувать запросы
-    const SYNC_ENDPOINTS = [
-      'https://keyvalue.immanuel.co/api/KeyVal'
-    ];
+    const KV_BASE = 'https://keyvalue.immanuel.co/api/KeyVal';
 
     let syncRoom = safeGet(SYNC_ROOM_STORAGE_KEY) || DEFAULT_SYNC_ROOM;
     let lastSyncedAt = 0;
     let syncSeq = 0;
     let isSyncing = false;
-    let syncStatusLabel = 'Ожидание';
 
     function getCompactPayload(st) {
       return {
-        rmmCompletedIds: Array.isArray(st.rmmCompletedIds) ? st.rmmCompletedIds : [],
-        rmmDailyLog: st.rmmDailyLog && typeof st.rmmDailyLog === 'object' ? st.rmmDailyLog : {},
-        sashaChecks: st.sashaChecks && typeof st.sashaChecks === 'object' ? st.sashaChecks : {},
-        sashaTasks: Array.isArray(st.sashaTasks) ? st.sashaTasks : []
+        rmmCompletedIds: Array.isArray(st.rmmCompletedIds) ? st.rmmCompletedIds.slice() : [],
+        rmmDailyLog: st.rmmDailyLog && typeof st.rmmDailyLog === 'object' ? JSON.parse(JSON.stringify(st.rmmDailyLog)) : {},
+        sashaChecks: st.sashaChecks && typeof st.sashaChecks === 'object' ? JSON.parse(JSON.stringify(st.sashaChecks)) : {},
+        sashaTasks: Array.isArray(st.sashaTasks) ? JSON.parse(JSON.stringify(st.sashaTasks)) : []
       };
     }
 
     function getFullRoomKey() {
       const clean = (syncRoom || DEFAULT_SYNC_ROOM).trim().replace(/[^a-zA-Z0-9_-]/g, '_');
-      return `st15_${clean || DEFAULT_SYNC_ROOM}`;
+      return `st16_${clean || DEFAULT_SYNC_ROOM}`;
     }
 
     function setSyncStatus(text, isError = false) {
-      syncStatusLabel = text;
       const el = document.getElementById('sync-status-label');
       if (el) {
         el.textContent = text;
@@ -1202,34 +1211,42 @@
       }
     }
 
-    function mergeCompactIntoState(remotePayload, remoteSeq, remoteTs) {
+    function applyIncomingPayload(remotePayload, remoteSeq, remoteTs) {
       if (!remotePayload || typeof remotePayload !== 'object') return false;
       const seq = Number(remoteSeq || 0);
       const ts = Number(remoteTs || 0);
-      if (seq <= syncSeq && ts <= lastSyncedAt) return false;
-
       let changed = false;
 
       if (Array.isArray(remotePayload.rmmCompletedIds)) {
-        const mergedIds = Array.from(new Set([...(state.rmmCompletedIds || []), ...remotePayload.rmmCompletedIds]));
-        if (seq > syncSeq || ts > lastSyncedAt) {
-          // Если удалённая версия новее по счётчику/времени, берём её актуальный список
+        if (seq > syncSeq || ts > lastSyncedAt || state.rmmCompletedIds.length === 0) {
           if (JSON.stringify(state.rmmCompletedIds) !== JSON.stringify(remotePayload.rmmCompletedIds)) {
             state.rmmCompletedIds = remotePayload.rmmCompletedIds.slice();
             changed = true;
           }
-        } else if (mergedIds.length !== (state.rmmCompletedIds || []).length) {
-          state.rmmCompletedIds = mergedIds;
-          changed = true;
+        } else {
+          const unionIds = Array.from(new Set([...(state.rmmCompletedIds || []), ...remotePayload.rmmCompletedIds]));
+          if (unionIds.length !== state.rmmCompletedIds.length) {
+            state.rmmCompletedIds = unionIds;
+            changed = true;
+          }
         }
       }
 
       if (remotePayload.rmmDailyLog && typeof remotePayload.rmmDailyLog === 'object') {
         Object.keys(remotePayload.rmmDailyLog).forEach((dayKey) => {
           const remoteArr = Array.isArray(remotePayload.rmmDailyLog[dayKey]) ? remotePayload.rmmDailyLog[dayKey] : [];
-          if (JSON.stringify(state.rmmDailyLog[dayKey] || []) !== JSON.stringify(remoteArr)) {
-            state.rmmDailyLog[dayKey] = remoteArr.slice();
-            changed = true;
+          const localArr = Array.isArray(state.rmmDailyLog[dayKey]) ? state.rmmDailyLog[dayKey] : [];
+          if (seq > syncSeq || ts > lastSyncedAt) {
+            if (JSON.stringify(localArr) !== JSON.stringify(remoteArr)) {
+              state.rmmDailyLog[dayKey] = remoteArr.slice();
+              changed = true;
+            }
+          } else {
+            const mergedDayArr = Array.from(new Set([...localArr, ...remoteArr]));
+            if (mergedDayArr.length !== localArr.length) {
+              state.rmmDailyLog[dayKey] = mergedDayArr;
+              changed = true;
+            }
           }
         });
       }
@@ -1238,16 +1255,18 @@
         Object.keys(remotePayload.sashaChecks).forEach((dayKey) => {
           const remoteDay = remotePayload.sashaChecks[dayKey] || {};
           const localDay = state.sashaChecks[dayKey] || {};
-          const mergedDay = { ...localDay, ...remoteDay };
-          if (JSON.stringify(localDay) !== JSON.stringify(mergedDay)) {
-            state.sashaChecks[dayKey] = mergedDay;
+          const nextDay = (seq > syncSeq || ts > lastSyncedAt)
+            ? { ...localDay, ...remoteDay }
+            : { ...remoteDay, ...localDay };
+          if (JSON.stringify(localDay) !== JSON.stringify(nextDay)) {
+            state.sashaChecks[dayKey] = nextDay;
             changed = true;
           }
         });
       }
 
       if (Array.isArray(remotePayload.sashaTasks) && remotePayload.sashaTasks.length) {
-        if (JSON.stringify(state.sashaTasks) !== JSON.stringify(remotePayload.sashaTasks)) {
+        if ((seq > syncSeq || ts > lastSyncedAt) && JSON.stringify(state.sashaTasks) !== JSON.stringify(remotePayload.sashaTasks)) {
           state.sashaTasks = JSON.parse(JSON.stringify(remotePayload.sashaTasks));
           changed = true;
         }
@@ -1267,32 +1286,22 @@
     async function pushToCloud() {
       if (isSyncing) return;
       isSyncing = true;
-      syncSeq += 1;
-      lastSyncedAt = Date.now();
-
       const envelope = {
         updatedAt: lastSyncedAt,
         seq: syncSeq,
         compact: getCompactPayload(state)
       };
 
-      safeSet(STATE_STORAGE_KEY, JSON.stringify({
-        updatedAt: lastSyncedAt,
-        seq: syncSeq,
-        data: state
-      }));
-
       const encodedKey = encodeURIComponent(getFullRoomKey());
       const encodedVal = encodeURIComponent(JSON.stringify(envelope));
-      const base = SYNC_ENDPOINTS[0];
 
       try {
-        let res = await fetch(`${base}/Update/${encodedKey}/${encodedVal}`, {
+        let res = await fetch(`${KV_BASE}/Update/${encodedKey}/${encodedVal}`, {
           method: 'POST',
           cache: 'no-store'
         });
         if (!res.ok) {
-          res = await fetch(`${base}/Store/${encodedKey}/${encodedVal}`, {
+          res = await fetch(`${KV_BASE}/Store/${encodedKey}/${encodedVal}`, {
             method: 'POST',
             cache: 'no-store'
           });
@@ -1300,10 +1309,10 @@
         if (res.ok) {
           setSyncStatus(`Облако ✓ (#${syncSeq})`, false);
         } else {
-          setSyncStatus(`Сервер ${res.status} (локально)`, true);
+          setSyncStatus(`Облако недоступно (${res.status})`, true);
         }
       } catch (e) {
-        setSyncStatus('Нет связи с облаком (локально)', true);
+        setSyncStatus('Сеть блокирует облако (жми ⇄ Код)', true);
       } finally {
         isSyncing = false;
       }
@@ -1313,20 +1322,19 @@
       if (isSyncing) return false;
       isSyncing = true;
       const encodedKey = encodeURIComponent(getFullRoomKey());
-      const base = SYNC_ENDPOINTS[0];
 
       try {
-        const res = await fetch(`${base}/Get/${encodedKey}?_=${Date.now()}`, {
+        const res = await fetch(`${KV_BASE}/Get/${encodedKey}?_=${Date.now()}`, {
           method: 'GET',
           cache: 'no-store'
         });
         if (!res.ok) {
-          setSyncStatus(`Облако: статус ${res.status}`, true);
+          setSyncStatus(`Облако: ${res.status}`, true);
           return false;
         }
         const rawText = await res.text();
         if (!rawText || rawText === 'null' || rawText === '""') {
-          setSyncStatus('Облако пусто — поставьте галочку', false);
+          setSyncStatus('Облако: ожидание отметок', false);
           return false;
         }
 
@@ -1335,15 +1343,66 @@
           parsed = JSON.parse(parsed);
         }
 
-        const payload = parsed.compact || parsed.data || null;
-        const changed = mergeCompactIntoState(payload, parsed.seq, parsed.updatedAt);
+        const payload = parsed && (parsed.compact || parsed.data) ? (parsed.compact || parsed.data) : null;
+        const changed = applyIncomingPayload(payload, parsed.seq, parsed.updatedAt);
         setSyncStatus(`Облако ✓ (${new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })})`, false);
         return changed;
       } catch (e) {
-        setSyncStatus('Ошибка загрузки из облака', true);
+        setSyncStatus('Облако недоступно (жми ⇄ Код)', true);
         return false;
       } finally {
         isSyncing = false;
+      }
+    }
+
+    function encodeSyncCode() {
+      const pack = {
+        updatedAt: lastSyncedAt || Date.now(),
+        seq: syncSeq || 1,
+        compact: getCompactPayload(state)
+      };
+      const jsonStr = JSON.stringify(pack);
+      const bytes = new TextEncoder().encode(jsonStr);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) {
+        bin += String.fromCharCode(bytes[i]);
+      }
+      return btoa(bin);
+    }
+
+    function decodeAndApplySyncCode(codeStr) {
+      const cleaned = (codeStr || '').trim();
+      if (!cleaned) return { ok: false, msg: 'Вставьте код синхронизации' };
+      try {
+        const bin = atob(cleaned);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        const jsonStr = new TextDecoder().decode(bytes);
+        const parsed = JSON.parse(jsonStr);
+        const payload = parsed && (parsed.compact || parsed.data) ? (parsed.compact || parsed.data) : null;
+        if (!payload) return { ok: false, msg: 'Некорректный формат кода' };
+
+        const nextSeq = Math.max(Number(parsed.seq || 0), syncSeq + 1);
+        const nextTs = Math.max(Number(parsed.updatedAt || 0), Date.now());
+        applyIncomingPayload(payload, nextSeq, nextTs);
+        if (Array.isArray(payload.rmmCompletedIds)) state.rmmCompletedIds = payload.rmmCompletedIds.slice();
+        if (payload.rmmDailyLog && typeof payload.rmmDailyLog === 'object') state.rmmDailyLog = JSON.parse(JSON.stringify(payload.rmmDailyLog));
+        if (payload.sashaChecks && typeof payload.sashaChecks === 'object') state.sashaChecks = JSON.parse(JSON.stringify(payload.sashaChecks));
+        if (Array.isArray(payload.sashaTasks) && payload.sashaTasks.length) state.sashaTasks = JSON.parse(JSON.stringify(payload.sashaTasks));
+
+        syncSeq = nextSeq;
+        lastSyncedAt = nextTs;
+        safeSet(STATE_STORAGE_KEY, JSON.stringify({
+          updatedAt: lastSyncedAt,
+          seq: syncSeq,
+          data: state
+        }));
+        renderAll();
+        return { ok: true, msg: 'Данные успешно применены!' };
+      } catch (e) {
+        return { ok: false, msg: 'Ошибка чтения кода' };
       }
     }
 
@@ -1471,6 +1530,51 @@
       }
     });
 
+    document.getElementById('sync-code-btn').addEventListener('click', () => {
+      const panel = document.getElementById('sync-code-panel');
+      const area = document.getElementById('sync-code-area');
+      const msg = document.getElementById('sync-code-msg');
+      panel.classList.toggle('hidden');
+      if (!panel.classList.contains('hidden')) {
+        area.value = encodeSyncCode();
+        msg.textContent = '';
+      }
+    });
+
+    document.getElementById('close-sync-code-btn').addEventListener('click', () => {
+      document.getElementById('sync-code-panel').classList.add('hidden');
+    });
+
+    document.getElementById('copy-sync-code-btn').addEventListener('click', async () => {
+      const area = document.getElementById('sync-code-area');
+      const msg = document.getElementById('sync-code-msg');
+      const code = encodeSyncCode();
+      area.value = code;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(code);
+          msg.style.color = 'var(--green)';
+          msg.textContent = 'Код скопирован в буфер обмена';
+          return;
+        }
+      } catch (e) {}
+      area.focus();
+      area.select();
+      msg.style.color = 'var(--cyan)';
+      msg.textContent = 'Выделите и скопируйте код вручную';
+    });
+
+    document.getElementById('apply-sync-code-btn').addEventListener('click', () => {
+      const area = document.getElementById('sync-code-area');
+      const msg = document.getElementById('sync-code-msg');
+      const res = decodeAndApplySyncCode(area.value);
+      msg.style.color = res.ok ? 'var(--green)' : '#fca5a5';
+      msg.textContent = res.msg;
+      if (res.ok) {
+        setSyncStatus('Обновлено кодом ✓', false);
+      }
+    });
+
     setInterval(async () => {
       if (!currentUser) return;
       const changed = await pullFromCloud();
@@ -1495,11 +1599,13 @@
       renderSchedule();
     });
 
-    document.getElementById('btn-view-friend').addEventListener('click', () => {
+    document.getElementById('btn-view-friend').addEventListener('click', async () => {
       viewingUser = currentUser === 'rmm' ? 'sasha' : 'rmm';
       editingTaskId = null;
       editingRmmId = null;
       renderSchedule();
+      const changed = await pullFromCloud();
+      if (changed) renderAll();
     });
 
     function getWeekDates() {
