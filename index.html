@@ -590,7 +590,11 @@
         <span id="main-title" style="font-size:1.25rem;font-weight:800;">Учебное расписание</span>
         <span id="user-badge" class="badge-user"></span>
       </div>
-      <button type="button" id="logout-btn" class="btn-logout">Выйти</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span id="sync-status-label" style="font-size:0.78rem;color:var(--muted);padding:5px 10px;border-radius:8px;background:var(--panel-2);border:1px solid var(--border);">Синхронизация</span>
+        <button type="button" id="sync-now-btn" class="mini-btn" title="Обновить данные с другого устройства">↻ Обновить</button>
+        <button type="button" id="logout-btn" class="btn-logout">Выйти</button>
+      </div>
     </div>
 
     <!-- КНОПКИ ПЕРЕКЛЮЧЕНИЯ ВКЛАДОК -->
@@ -1159,28 +1163,139 @@
       return getDateKey(new Date());
     }
 
+    // === ОБЩАЯ СИНХРОНИЗАЦИЯ МЕЖДУ УСТРОЙСТВАМИ ===
+    const SYNC_ROOM_STORAGE_KEY = 'rmm_sasha_sync_room_v1';
+    const STATE_STORAGE_KEY = 'tracker_v14_synced_state';
+    const DEFAULT_SYNC_ROOM = 'rmm-sasha-2026-shared';
+    // Публичный бесплатный Key-Value сервис для синхронизации между устройствами
+    const KV_API_BASE = 'https://keyvalue.immanuel.co/api/KeyVal';
+
+    let syncRoom = safeGet(SYNC_ROOM_STORAGE_KEY) || DEFAULT_SYNC_ROOM;
+    let lastSyncedAt = 0;
+    let isSyncing = false;
+    let syncStatusLabel = 'Локально';
+
+    function getFullRoomKey() {
+      return `study_tracker_${syncRoom.trim() || DEFAULT_SYNC_ROOM}`;
+    }
+
+    function setSyncStatus(text) {
+      syncStatusLabel = text;
+      const el = document.getElementById('sync-status-label');
+      if (el) el.textContent = text;
+    }
+
+    function applyCloudEnvelope(envelope) {
+      if (!envelope || typeof envelope !== 'object' || !envelope.data) return false;
+      const remoteTs = Number(envelope.updatedAt || 0);
+      if (remoteTs <= lastSyncedAt) return false;
+
+      const d = envelope.data;
+      state = {
+        rmmDays: Array.isArray(d.rmmDays) && d.rmmDays.length ? d.rmmDays : JSON.parse(JSON.stringify(RMM_DEFAULT_DAYS)),
+        rmmCompletedIds: Array.isArray(d.rmmCompletedIds) ? d.rmmCompletedIds : [],
+        rmmDailyLog: d.rmmDailyLog && typeof d.rmmDailyLog === 'object' ? d.rmmDailyLog : {},
+        sashaTasks: Array.isArray(d.sashaTasks) && d.sashaTasks.length ? d.sashaTasks : JSON.parse(JSON.stringify(SASHA_DEFAULT_TASKS)),
+        sashaChecks: d.sashaChecks && typeof d.sashaChecks === 'object' ? d.sashaChecks : {}
+      };
+      lastSyncedAt = remoteTs;
+      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: lastSyncedAt, data: state }));
+      return true;
+    }
+
+    async function pushToCloud(force = false) {
+      if (isSyncing && !force) return;
+      isSyncing = true;
+      const ts = Date.now();
+      lastSyncedAt = Math.max(lastSyncedAt, ts);
+      const envelope = { updatedAt: lastSyncedAt, data: state };
+      safeSet(STATE_STORAGE_KEY, JSON.stringify(envelope));
+
+      const key = encodeURIComponent(getFullRoomKey());
+      try {
+        // Сначала пробуем обновить существующий ключ (Update), при необходимости создаём (Store)
+        let res = await fetch(`${KV_API_BASE}/Update/${key}/${encodeURIComponent(JSON.stringify(envelope))}`, {
+          method: 'POST'
+        });
+        if (!res.ok) {
+          res = await fetch(`${KV_API_BASE}/Store/${key}/${encodeURIComponent(JSON.stringify(envelope))}`, {
+            method: 'POST'
+          });
+        }
+        if (res.ok) {
+          setSyncStatus('Облако: синхронизировано ✓');
+        } else {
+          setSyncStatus('Локально (сервер недоступен)');
+        }
+      } catch (e) {
+        setSyncStatus('Локально (нет сети)');
+      } finally {
+        isSyncing = false;
+      }
+    }
+
+    async function pullFromCloud() {
+      if (isSyncing) return false;
+      isSyncing = true;
+      const key = encodeURIComponent(getFullRoomKey());
+      try {
+        const res = await fetch(`${KV_API_BASE}/Get/${key}?t=${Date.now()}`, {
+          method: 'GET',
+          cache: 'no-store'
+        });
+        if (!res.ok) {
+          setSyncStatus('Облако: готово к записи');
+          return false;
+        }
+        const rawText = await res.text();
+        if (!rawText || rawText === 'null' || rawText === '""') {
+          setSyncStatus('Облако: пусто (сохранит при изменении)');
+          return false;
+        }
+        // keyvalue.immanuel.co иногда возвращает строку в кавычках
+        let parsed = JSON.parse(rawText);
+        if (typeof parsed === 'string') {
+          parsed = JSON.parse(parsed);
+        }
+        const changed = applyCloudEnvelope(parsed);
+        setSyncStatus('Облако: актуально ✓');
+        return changed;
+      } catch (e) {
+        setSyncStatus('Локально (офлайн)');
+        return false;
+      } finally {
+        isSyncing = false;
+      }
+    }
+
     function loadState() {
       const fresh = createFreshState();
-      const raw = safeGet('tracker_v13_state');
+      const raw = safeGet(STATE_STORAGE_KEY);
       if (raw) {
         try {
           const parsed = JSON.parse(raw);
-          return {
-            rmmDays: Array.isArray(parsed.rmmDays) && parsed.rmmDays.length ? parsed.rmmDays : fresh.rmmDays,
-            rmmCompletedIds: Array.isArray(parsed.rmmCompletedIds) ? parsed.rmmCompletedIds : [],
-            rmmDailyLog: parsed.rmmDailyLog && typeof parsed.rmmDailyLog === 'object' ? parsed.rmmDailyLog : {},
-            sashaTasks: Array.isArray(parsed.sashaTasks) && parsed.sashaTasks.length ? parsed.sashaTasks : fresh.sashaTasks,
-            sashaChecks: parsed.sashaChecks && typeof parsed.sashaChecks === 'object' ? parsed.sashaChecks : {}
-          };
+          if (parsed && parsed.data) {
+            lastSyncedAt = Number(parsed.updatedAt || 0);
+            const d = parsed.data;
+            return {
+              rmmDays: Array.isArray(d.rmmDays) && d.rmmDays.length ? d.rmmDays : fresh.rmmDays,
+              rmmCompletedIds: Array.isArray(d.rmmCompletedIds) ? d.rmmCompletedIds : [],
+              rmmDailyLog: d.rmmDailyLog && typeof d.rmmDailyLog === 'object' ? d.rmmDailyLog : {},
+              sashaTasks: Array.isArray(d.sashaTasks) && d.sashaTasks.length ? d.sashaTasks : fresh.sashaTasks,
+              sashaChecks: d.sashaChecks && typeof d.sashaChecks === 'object' ? d.sashaChecks : {}
+            };
+          }
         } catch (e) {}
       }
-      safeSet('tracker_v13_state', JSON.stringify(fresh));
+      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: 0, data: fresh }));
       return fresh;
     }
 
     let state = loadState();
     function saveState() {
-      safeSet('tracker_v13_state', JSON.stringify(state));
+      lastSyncedAt = Date.now();
+      safeSet(STATE_STORAGE_KEY, JSON.stringify({ updatedAt: lastSyncedAt, data: state }));
+      pushToCloud();
     }
 
     const codeInputEl = document.getElementById('code-input');
@@ -1262,7 +1377,26 @@
       editingTaskId = null;
       editingRmmId = null;
       renderAll();
+      pullFromCloud().then((changed) => {
+        if (changed) renderAll();
+      });
     }
+
+    document.getElementById('sync-now-btn').addEventListener('click', async () => {
+      setSyncStatus('Обновление...');
+      const changed = await pullFromCloud();
+      if (changed && currentUser) {
+        renderAll();
+      }
+    });
+
+    setInterval(async () => {
+      if (!currentUser) return;
+      const changed = await pullFromCloud();
+      if (changed) {
+        renderAll();
+      }
+    }, 8000);
 
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
